@@ -197,6 +197,7 @@ impl MonitorManager {
             if finished {
                 true
             }else {
+                handle.abort();
                 false
             }
         }else {
@@ -276,11 +277,15 @@ impl MonitorManager {
             monitors.get(&id).cloned() 
         };
         if let Some(monitor) = monitor_to_update {
-            *monitor.lock().control_signal.lock() = signal;
-            true
-        } else {
-            false
+            let target = monitor.lock();
+            if *target.monitor_enabled.read()
+                && target.task_handle.as_ref().is_some_and(|handle| !handle.is_finished())
+            {
+                *target.control_signal.lock() = signal;
+                return true;
+            }
         }
+        false
     }
 
     // 获取指定ID的监控目标完整信息
@@ -297,15 +302,18 @@ impl MonitorManager {
     }
 
     // 获取指定目标历史控制台输出
-    pub fn get_target_console_output(&self, id: usize) -> Vec<ConsoleMsg>{
+    pub fn get_target_console_output(&self, id: usize, after_sequence: Option<u64>) -> Vec<ConsoleMsg> {
         let monitor = {
             let monitors = self.monitors.lock();
             monitors.get(&id).cloned()
         };
         if let Some(monitor) = monitor {
-            let lock_info = monitor.lock();
-            let outputs = lock_info.console_outputs.lock();
-            return outputs.iter().cloned().collect();
+            let history = monitor.lock().console_outputs.clone();
+            let outputs = history.lock();
+            let start = after_sequence.map_or(0, |sequence| {
+                outputs.partition_point(|line| line.sequence <= sequence)
+            });
+            return outputs.iter().skip(start).cloned().collect();
         }
         vec![]
     }

@@ -300,7 +300,7 @@
                         'loading': loadingStates[target.id]
                       }"
                       :title="target.performance_record?.running ? '停止进程' : '启动进程'"
-                      @click="target.performance_record?.running ? stopProcess(target.id, $event) : startProcess(target.id, $event)"
+                      @click="controlProcess(target.id, target.performance_record?.running ? 'stop' : 'start')"
                     >
                       <span class="material-symbols-outlined">
                         {{ target.performance_record?.running ?
@@ -756,7 +756,7 @@
             </button>
           </div>
           <div class="log-content-area">
-            <div v-for="log in logList" class="log-entry selectable">
+            <div v-for="log in logList" :key="log.id" class="log-entry selectable">
               <span class="log-time">{{ log.time }}</span>
               <span
                 class="log-level"

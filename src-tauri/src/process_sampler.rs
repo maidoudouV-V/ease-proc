@@ -128,41 +128,15 @@ impl ProcessSampler {
         let mut total_cpu = 0.0;
         let mut total_mem = 0;
         let sys = self.sys.read();
-        if sys.process(root_pid).is_none() {
-            return ProcStat{
-                pid: root_pid,
-                cpu_usage: total_cpu,
-                memory: total_mem,
-            };
-        }
-        // 构造索引 parent -> children
-        let mut child_map: HashMap<Pid, Vec<Pid>> = HashMap::new();
-        for (pid, process) in sys.processes() {
-            if let Some(parent_pid) = process.parent() {
-                child_map.entry(parent_pid).or_default().push(*pid);
-            }
-        }
-        let mut queue = VecDeque::new();
-        queue.push_back(root_pid);
-        if let Some(root_proc) = sys.process(root_pid) {
-            total_cpu += root_proc.cpu_usage() as f64;
-            total_mem += root_proc.memory();
-        }
-        // BFS 查找子进程
-        while let Some(current_pid) = queue.pop_front() {
-            if let Some(processes) = child_map.get(&current_pid){
-                for pid in processes {
-                    if let Some(process) = sys.process(*pid) {
-                        total_cpu += process.cpu_usage() as f64;
-                        total_mem += process.memory();
-                        queue.push_back(*pid);
-                    }
-                }
+        for pid in collect_process_tree(&sys, root_pid) {
+            if let Some(process) = sys.process(pid) {
+                total_cpu += process.cpu_usage() as f64;
+                total_mem += process.memory();
             }
         }
         ProcStat{
             pid: root_pid,
-            cpu_usage: total_cpu / self.cpu_len as f64,
+            cpu_usage: total_cpu / self.cpu_len.max(1) as f64,
             memory: total_mem,
         }
     }
@@ -199,4 +173,35 @@ impl ProcessSampler {
         }
         None
     }
+}
+
+pub(crate) fn collect_process_tree(system: &System, root_pid: Pid) -> Vec<Pid> {
+    if system.process(root_pid).is_none() {
+        return Vec::new();
+    }
+
+    let mut children = HashMap::<Pid, Vec<Pid>>::new();
+    for (&pid, process) in system.processes() {
+        let Some(parent_pid) = process.parent() else {
+            continue;
+        };
+        if let Some(parent) = system.process(parent_pid) {
+            // Windows 会复用 PID。比子进程更新的进程不能是它的父进程。
+            if process.start_time() > 0 && parent.start_time() > process.start_time() {
+                continue;
+            }
+            children.entry(parent_pid).or_default().push(pid);
+        }
+    }
+
+    let mut visited = HashSet::from([root_pid]);
+    let mut queue = VecDeque::from([root_pid]);
+    let mut pids = Vec::new();
+    while let Some(pid) = queue.pop_front() {
+        pids.push(pid);
+        if let Some(child_pids) = children.get(&pid) {
+            queue.extend(child_pids.iter().copied().filter(|child| visited.insert(*child)));
+        }
+    }
+    pids
 }

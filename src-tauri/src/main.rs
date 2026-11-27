@@ -175,6 +175,7 @@ fn main() {
         tauri::async_runtime::spawn(async move {
             // 初始化节点
             let machine_id =get_or_init_uuid(&db_conn).expect("无法获取uuid");
+            drop(db_conn);
             println!("应用唯一ID: {}", machine_id);
             let tcp_connect_timeout = Duration::from_secs(3);
             let tcp_write_timeout = Duration::from_secs(5);

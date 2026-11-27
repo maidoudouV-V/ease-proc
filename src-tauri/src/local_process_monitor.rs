@@ -3,7 +3,8 @@ use std::io::{self};
 use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
-use std::collections::{HashMap, HashSet, VecDeque}; use chrono::Local;
+use std::collections::VecDeque;
+use chrono::Local;
 use encoding_rs::GBK;
 use parking_lot::{Mutex, RwLock};
 use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System};
@@ -11,7 +12,7 @@ use tauri::{AppHandle, Manager};
 use tokio::io::{AsyncRead, AsyncReadExt, BufReader};
 use tokio::process::{Child, Command};
 use tokio::spawn;
-use tokio::time::{interval, sleep, MissedTickBehavior};
+use tokio::time::{interval, sleep, timeout, MissedTickBehavior};
 use tracing::{debug, error, info};
 use winapi::um::winbase::{CREATE_NEW_CONSOLE, CREATE_NEW_PROCESS_GROUP, CREATE_NO_WINDOW};
 
@@ -19,7 +20,7 @@ use winapi::um::winbase::{CREATE_NEW_CONSOLE, CREATE_NEW_PROCESS_GROUP, CREATE_N
 use serde::Serialize;
 use crate::monitor::{ConsoleMsg, LocalProcessConfig, LocalProcessMonitorRecord, MonitorRecord, StatusSignal};
 use crate::process_guard::add_to_job;
-use crate::process_sampler::ProcessSampler;
+use crate::process_sampler::{collect_process_tree, ProcessSampler};
 
 
 /// 本地进程性能记录
@@ -95,19 +96,28 @@ pub async fn run_program_monitor( id:usize, config: LocalProcessConfig,
     while *monitor_enabled.read() {
         // 接收启动或关闭进程指令
         {
-            let signal = control_signal.lock().clone();
+            let signal = std::mem::take(&mut *control_signal.lock());
             if !signal.is_empty() {
-                *control_signal.lock() = String::new();
                 if signal == "stop" {
                     debug!("收到手动停止信号，正在停止程序 {}", alias);
                     temp_stop = true;
                     // 检查进程是否还在
                     if let Some(current_pid) = pid_running{
-                        pid_running = None;
                         if process_sampler.check_alive(current_pid, &program_name) {
-                            kill_process(current_pid.as_u32()).await.expect("停止进程失败");
+                            if let Err(err) = kill_process(current_pid.as_u32()).await {
+                                error!("停止监控进程 {} 失败: {}", alias, err);
+                                let _ = app_handle.emit_all("status_signal", StatusSignal {
+                                    mt_id: id,
+                                    target_type: "LocalProcess".to_string(),
+                                    signal: "stop_error".to_string(),
+                                    message: format!("停止 {} 失败: {}", alias, err),
+                                });
+                                sleep(Duration::from_secs(1)).await;
+                                continue;
+                            }
                             info!("已手动停止监控进程 {} PID:{}", alias, current_pid);
                         }
+                        pid_running = None;
                     }
                     let mut performance_records_lock = performance_records.lock();
                     performance_records_lock.pop_back();
@@ -129,13 +139,12 @@ pub async fn run_program_monitor( id:usize, config: LocalProcessConfig,
                 }else if signal == "start" {
                     debug!("收到手动启动信号，启动程序 {}", alias);
                     if pid_running.is_none(){
-                        let child_res = start_process(&program_path, config.capture_output, app_handle.clone(), id, console_outputs.clone());
+                        let child_res = start_process(&program_path, config.capture_output, console_outputs.clone());
                         match child_res {
                             Ok(child) => {
                                 let new_pid = Pid::from_u32(child.id().unwrap());
                                 pid_running = Some(new_pid);
-                                let mut performance_records_lock = performance_records.lock();
-                                performance_records_lock.push_front(MonitorRecord::LocalProcess(LocalProcessMonitorRecord{
+                                performance_records.lock().push_front(MonitorRecord::LocalProcess(LocalProcessMonitorRecord{
                                     mt_id: id,
                                     cpu_usage: 0.0,
                                     memory_usage: 0,
@@ -224,7 +233,7 @@ pub async fn run_program_monitor( id:usize, config: LocalProcessConfig,
             if pid_running.is_none() && config.auto_restart && !temp_stop {
                 sleep(Duration::from_secs(1)).await; // 避免频繁重启
                 info!("正在自动重启程序 {}", alias);
-                let child_res = start_process(&program_path, config.capture_output, app_handle.clone(), id, console_outputs.clone());
+                let child_res = start_process(&program_path, config.capture_output, console_outputs.clone());
                 match child_res {
                     Ok(child) => {
                         // 直接从 Child 对象获取 PID
@@ -242,7 +251,9 @@ pub async fn run_program_monitor( id:usize, config: LocalProcessConfig,
         tokio::time::sleep(Duration::from_secs(1)).await;
     }
     if let Some(current_pid) = pid_running{
-        kill_process(current_pid.as_u32()).await.expect("停止进程失败");
+        if let Err(err) = kill_process(current_pid.as_u32()).await {
+            error!("停止监控进程 {} 失败: {}", alias, err);
+        }
     }
     info!("本地进程监控已停止 {}", alias);
 }
@@ -250,7 +261,7 @@ pub async fn run_program_monitor( id:usize, config: LocalProcessConfig,
 
 /// 启动目标程序，返回 `Child` 对象。
 /// capture_output: true = 接管输出且无黑窗； false = 独立黑窗运行
-pub fn start_process(program_path: &Path, capture_output: bool, app_handle: AppHandle, id:usize, console_outputs: Arc<Mutex<VecDeque<ConsoleMsg>>>) -> io::Result<Child> {
+fn start_process(program_path: &Path, capture_output: bool, console_outputs: Arc<Mutex<VecDeque<ConsoleMsg>>>) -> io::Result<Child> {
     let working_dir = program_path.parent().unwrap_or(Path::new("."));
     let mut cmd = Command::new(program_path);
     cmd.current_dir(working_dir);
@@ -275,11 +286,11 @@ pub fn start_process(program_path: &Path, capture_output: bool, app_handle: AppH
         }
         // 处理 stdout
         if let Some(stdout) = child.stdout.take() {
-            spawn(handle_output(stdout, app_handle.clone(), id, console_outputs.clone()));
+            spawn(handle_output(stdout, console_outputs.clone()));
         }
         // 处理 stderr
         if let Some(stderr) = child.stderr.take() {
-            spawn(handle_output(stderr, app_handle.clone(), id, console_outputs.clone()));
+            spawn(handle_output(stderr, console_outputs));
         }
     }
     Ok(child)
@@ -290,38 +301,25 @@ pub fn start_process(program_path: &Path, capture_output: bool, app_handle: AppH
 /// 先正常后强制关闭进程（递归清理整个进程树）
 pub async fn kill_process(pid: u32) -> io::Result<()> {
     let mut system = System::new();
-    system.refresh_processes(ProcessesToUpdate::All,true);
+    system.refresh_processes_specifics(ProcessesToUpdate::All, true, ProcessRefreshKind::nothing());
     let root_pid = Pid::from_u32(pid);
-    if system.process(root_pid).is_none() {
+    let pids_to_kill: Vec<_> = collect_process_tree(&system, root_pid)
+        .into_iter()
+        .filter_map(|pid| system.process(pid).map(|process| (pid, process.start_time())))
+        .collect();
+    if pids_to_kill.is_empty() {
         return Ok(());
     }
 
-    // 收集所有需要终止的 PID (包括根进程和所有子孙进程)
-    let mut pids_to_kill = vec![root_pid];
-    let mut queue = vec![root_pid];
-
-    // 查找所有后代
-    while let Some(parent) = queue.pop() {
-        for (child_pid, process) in system.processes() {
-            if let Some(ppid) = process.parent() {
-                if ppid == parent {
-                    // 发现子进程，加入队列继续查它的子进程
-                    queue.push(*child_pid);
-                    pids_to_kill.push(*child_pid);
-                }
-            }
-        }
-    }
-    // 尝试正常关闭 taskkill /T
-    // CREATE_NO_WINDOW = 0x08000000 避免黑窗
-    let test = Command::new("taskkill")
-        .args(&["/PID", &pid.to_string()])
-        .args(&["/T"]) 
-        .creation_flags(0x08000000) 
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status().await;
-    debug!("执行 taskkill 结果: {:?}", test);
+    let mut command = Command::new("taskkill");
+    command
+        .args(["/PID", &pid.to_string(), "/T"])
+        .creation_flags(CREATE_NO_WINDOW)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+    let result = timeout(Duration::from_secs(3), command.status()).await;
+    debug!("执行 taskkill 结果: {:?}", result);
 
     // 异步轮询等待退出
     let timeout = Duration::from_secs(3);
@@ -330,16 +328,10 @@ pub async fn kill_process(pid: u32) -> io::Result<()> {
 
     // 循环检查所有目标进程
     while start.elapsed() < timeout {
-        let mut all_dead = true;
-        system.refresh_processes_specifics(ProcessesToUpdate::All, true,ProcessRefreshKind::nothing());
-        for &target_pid in &pids_to_kill {
-            if system.process(target_pid).is_some() {
-                all_dead = false;
-                break;
-            }
-        }
-        
-        if all_dead {
+        system.refresh_processes_specifics(ProcessesToUpdate::All, true, ProcessRefreshKind::nothing());
+        if pids_to_kill.iter().all(|&(pid, start_time)| {
+            system.process(pid).map_or(true, |process| process.start_time() != start_time)
+        }) {
             return Ok(()); // 全部清理干净
         }
         sleep(interval).await;
@@ -347,14 +339,21 @@ pub async fn kill_process(pid: u32) -> io::Result<()> {
 
     // 超时未退，强制杀
     debug!("正在强制终止 PID: {}", pid);
-    system.refresh_processes(ProcessesToUpdate::All, true);
-    for &target_pid in &pids_to_kill {
-        if let Some(process) = system.process(target_pid) {
-            let _ = process.kill(); 
+    system.refresh_processes_specifics(ProcessesToUpdate::All, true, ProcessRefreshKind::nothing());
+    let mut failed = Vec::new();
+    for &(pid, start_time) in pids_to_kill.iter().rev() {
+        if let Some(process) = system.process(pid).filter(|process| process.start_time() == start_time) {
+            if !process.kill() {
+                failed.push(pid);
+            }
         }
     }
 
-    Ok(())
+    if failed.is_empty() {
+        Ok(())
+    } else {
+        Err(io::Error::other(format!("无法终止进程 {:?}", failed)))
+    }
 }
 
 
@@ -377,7 +376,10 @@ fn paths_are_equal(p1: &Path, p2: &Path) -> bool {
 }
 
 
-async fn handle_output <R>(out:R, app_handle: AppHandle, id:usize, console_outputs: Arc<Mutex<VecDeque<ConsoleMsg>>>) where R: AsyncRead + Unpin + Send + 'static {
+async fn handle_output<R>(out: R, console_outputs: Arc<Mutex<VecDeque<ConsoleMsg>>>)
+where
+    R: AsyncRead + Unpin + Send + 'static,
+{
     let mut reader = BufReader::new(out);
     let mut buf = [0u8; 4096];
     let mut pending: Vec<u8> = Vec::new();
@@ -388,7 +390,7 @@ async fn handle_output <R>(out:R, app_handle: AppHandle, id:usize, console_outpu
             _ = ticker.tick() => {
                 // 无换行残余按秒刷新
                 if !pending.is_empty() {
-                    emit_console_line(&pending, &app_handle, id, &console_outputs);
+                    cache_console_line(&pending, &console_outputs);
                     pending.clear();
                 }
             }
@@ -402,14 +404,17 @@ async fn handle_output <R>(out:R, app_handle: AppHandle, id:usize, console_outpu
                     }
                 };
 
+                let previous_len = pending.len();
                 pending.extend_from_slice(&buf[..n]);
 
-                // 有换行立即刷新
+                // 有换行立即保存到历史记录
                 let mut start = 0;
-                while let Some(rel_pos) = pending[start..].iter().position(|&b| b == b'\n') {
-                    let pos = start + rel_pos;
-                    emit_console_line(&pending[start..=pos], &app_handle, id, &console_outputs);
-                    start = pos + 1;
+                for (offset, byte) in buf[..n].iter().enumerate() {
+                    if *byte == b'\n' {
+                        let end = previous_len + offset + 1;
+                        cache_console_line(&pending[start..end], &console_outputs);
+                        start = end;
+                    }
                 }
                 // 清理已消费部分
                 if start > 0 {
@@ -421,11 +426,11 @@ async fn handle_output <R>(out:R, app_handle: AppHandle, id:usize, console_outpu
     }
     // flush 最后残余
     if !pending.is_empty() {
-        emit_console_line(&pending, &app_handle, id, &console_outputs);
+        cache_console_line(&pending, &console_outputs);
     }
 }
 
-fn emit_console_line(bytes: &[u8], app_handle: &AppHandle, id: usize, console_outputs: &Arc<Mutex<VecDeque<ConsoleMsg>>>) {
+fn cache_console_line(bytes: &[u8], console_outputs: &Mutex<VecDeque<ConsoleMsg>>) {
     let text = match String::from_utf8(bytes.to_vec()) {
         Ok(s) => s,
         Err(_) => {
@@ -434,15 +439,16 @@ fn emit_console_line(bytes: &[u8], app_handle: &AppHandle, id: usize, console_ou
             cow.to_string()
         }
     };
-    let payload = ConsoleMsg{
+    let time = Local::now().format("%H:%M:%S%.3f").to_string();
+    let mut history = console_outputs.lock();
+    let sequence = history.back().map_or(1, |line| line.sequence + 1);
+    history.push_back(ConsoleMsg {
+        sequence,
         msg: text,
-        time: Local::now().format("%H:%M:%S%.3f").to_string()
-    };
-    let _ = app_handle.emit_all(&format!("console_out_stream_{}", id), &payload);
-    let mut lock = console_outputs.lock();
-    lock.push_back(payload);
-    if lock.len() > 2000 {
-        lock.pop_front();
+        time,
+    });
+    if history.len() > 2000 {
+        history.pop_front();
     }
 }
 

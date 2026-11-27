@@ -1,17 +1,17 @@
 const { appWindow } = window.__TAURI__.window;
 const { writeText } = window.__TAURI__.clipboard;
 const { invoke } = window.__TAURI__.tauri;
-const { listen } = window.__TAURI__.event;
+const MAX_CONSOLE_LINES = 2000;
+const REFRESH_INTERVAL_MS = 200;
 // 状态变量
 let consoleLines = [];
-let lineCount = 0;
+let lastSequence = null;
 let autoScrollEnabled = true;
 let showTimestamp = false;
 let isWaitingForStream = true;
 
 // DOM 元素引用
 const consoleOutput = document.getElementById("console-output");
-// const lineCountEl = document.getElementById("line-count");
 const autoScrollCheckbox = document.getElementById("auto-scroll");
 const showTimestampCheckbox = document.getElementById("show-timestamp");
 
@@ -61,21 +61,12 @@ function scrollToBottom() {
   }
 }
 
-// // 辅助函数：更新行数统计
-// function updateLineCount() {
-//   if (lineCountEl) {
-//     lineCountEl.textContent = lineCount;
-//   }
-// }
-
 // 功能实现：清空输出
 function clearConsoleData() {
   if (consoleOutput) {
     consoleOutput.innerHTML = "";
   }
   consoleLines = [];
-  lineCount = 0;
-  // updateLineCount();
 }
 document.getElementById("btn-clear")?.addEventListener("click", () => {
   clearConsoleData();
@@ -111,16 +102,16 @@ document.getElementById("btn-copy")?.addEventListener("click", async () => {
   }
 });
 
-// 暴露给外部调用的添加输出方法
-// time: 字符串时间戳（由外部传入）, text: 输出内容
-function appendConsole(time, text) {
-  // 保存数据
-  consoleLines.push({ time: time, text: text });
-  lineCount++;
-  // updateLineCount();
+function appendConsole(lines) {
+  if (!lines.length) return;
+  const overflow = Math.max(0, consoleLines.length + lines.length - MAX_CONSOLE_LINES);
+  consoleLines.splice(0, overflow);
+  for (let i = 0; i < overflow; i++) {
+    consoleOutput.removeChild(consoleOutput.firstChild);
+  }
 
-  // 创建 DOM 节点
-  if (consoleOutput) {
+  const fragment = document.createDocumentFragment();
+  for (const { time, text } of lines) {
     const row = document.createElement("div");
     row.className = "console-line";
 
@@ -137,18 +128,11 @@ function appendConsole(time, text) {
     row.appendChild(timeSpan);
     row.appendChild(textSpan);
 
-    consoleOutput.appendChild(row);
-
-    // 限制最大行数
-    if (consoleOutput.children.length > 2000) {
-      consoleOutput.removeChild(consoleOutput.firstChild);
-      consoleLines.shift();
-    }
-
-    if (autoScrollEnabled) {
-      scrollToBottom();
-    }
+    fragment.appendChild(row);
   }
+  consoleLines.push(...lines);
+  consoleOutput.appendChild(fragment);
+  if (autoScrollEnabled) scrollToBottom();
 }
 
 // 添加系统消息的辅助函数
@@ -158,35 +142,32 @@ function appendSystemMessage(msg) {
     now.toLocaleTimeString("zh-CN", { hour12: false }) +
     "." +
     now.getMilliseconds().toString().padStart(3, "0");
-  appendConsole(timeStr, msg);
+  appendConsole([{ time: timeStr, text: msg }]);
 }
 
-async function initConsole(mtId) {
-  const checkAndClearWaiting = () => {
-    if (isWaitingForStream) {
-      clearConsoleData();
-      isWaitingForStream = false;
-    }
-  };
-  // 获取实时输出
-  const unlisten = await listen(`console_out_stream_${mtId}`, (event) => {
-    checkAndClearWaiting();
-    appendConsole(event.payload.time, event.payload.msg);
-  });
+async function refreshConsole(mtId) {
   try {
-    // 获取历史缓存
-    const historyLogs = await invoke("get_target_console_output", {
-      id: parseInt(mtId),
+    const logs = await invoke("get_target_console_output", {
+      id: mtId,
+      afterSequence: lastSequence,
     });
-    if (historyLogs && historyLogs.length > 0) {
-      checkAndClearWaiting();
+    if (logs.length) {
+      if (isWaitingForStream) {
+        clearConsoleData();
+        isWaitingForStream = false;
+      }
+      appendConsole(
+        logs.slice(-MAX_CONSOLE_LINES).map(({ time, msg }) => ({ time, text: msg })),
+      );
+      lastSequence = logs[logs.length - 1].sequence;
     }
-    historyLogs.forEach((msg) => appendConsole(msg.time, msg.msg));
-  } catch (e) {
-    console.error("Failed to fetch history:", e);
+  } catch (error) {
+    console.error("读取控制台输出失败:", error);
+  } finally {
+    setTimeout(() => refreshConsole(mtId), REFRESH_INTERVAL_MS);
   }
 }
 
 // 初始化时添加一条准备就绪消息
 appendSystemMessage("等待输出流...");
-initConsole(id);
+if (id !== null && Number.isSafeInteger(Number(id))) refreshConsole(Number(id));

@@ -3,7 +3,6 @@ use std::env;
 use std::ops::Deref;
 use std::process::Command;
 use std::time::Duration;
-use crate::logging::LogEntry;
 use crate::monitor::{ConsoleMsg, LocalProcessConfig, MonitorShowInfo, MonitorTarget, MonitorTargetType};
 use crate::monitor_manager::MonitorManager;
 use crate::{calculate_sha256, compare_versions, NodeDiscoveryState, NodeInfo, UpdateDate, UPDATE_REQ_MAGIC};
@@ -20,6 +19,7 @@ use parking_lot::lock_api::RwLockReadGuard;
 use sysinfo::{System};
 use tauri::{AppHandle, State};
 use tokio::spawn;
+use tokio::task::spawn_blocking;
 use anyhow::{anyhow, Result};
 use serde::{Deserialize, Serialize};
 
@@ -95,28 +95,27 @@ pub async fn send_control_signal(monitor_manager: State<'_, Arc<MonitorManager>>
     if manager.change_control_signal(id, signal).await {
         Ok(())
     } else {
-        Err(format!("监控目标 {} 不存在，无法发送控制指令", id))
+        Err(format!("监控任务 {} 未运行，无法发送控制指令", id))
     }
 }
 
 /// 添加一个监控目标
 #[tauri::command]
-pub fn add_monitor_target(monitor_manager: State<'_, Arc<MonitorManager>>, new_target_form: MonitorTargetDto) -> Result<(), String> { 
-    let mut conn = monitor_manager.get_connection_pool().get().map_err(|e| e.to_string())?;
-    // 插入监控目标
-    conn.execute(
-        "INSERT INTO MonitorTarget (type, alias, monitor_enabled) VALUES (?1, ?2, ?3)",
-        (&new_target_form.target_type, &new_target_form.alias, false),
-    ).map_err(|e| e.to_string())?;
-    
-    let id = conn.last_insert_rowid() as usize;
-    
-    // 创建新的监控目标实例
-    let new_target = MonitorTarget::new(id, new_target_form.target_type, new_target_form.alias, false).unwrap();
-    
-    // 将新目标添加到管理器中
-    monitor_manager.add_monitor(id, Arc::new(Mutex::new(new_target)));
-    Ok(())
+pub async fn add_monitor_target(monitor_manager: State<'_, Arc<MonitorManager>>, new_target_form: MonitorTargetDto) -> Result<(), String> {
+    let manager = monitor_manager.inner().clone();
+    spawn_blocking(move || {
+        let conn = manager.get_connection_pool().get().map_err(|e| e.to_string())?;
+        conn.execute(
+            "INSERT INTO MonitorTarget (type, alias, monitor_enabled) VALUES (?1, ?2, ?3)",
+            (&new_target_form.target_type, &new_target_form.alias, false),
+        ).map_err(|e| e.to_string())?;
+
+        let id = conn.last_insert_rowid() as usize;
+        let new_target = MonitorTarget::new(id, new_target_form.target_type, new_target_form.alias, false)
+            .map_err(|e| e.to_string())?;
+        manager.add_monitor(id, Arc::new(Mutex::new(new_target)));
+        Ok(())
+    }).await.map_err(|e| e.to_string())?
 }
 
 
@@ -143,51 +142,45 @@ pub async fn get_monitor_full_config(monitor_manager: State<'_, Arc<MonitorManag
     }
 }
 
+#[derive(Serialize)]
+pub struct AppLogEntry {
+    id: i64,
+    time: String,
+    level: String,
+    message: String,
+}
+
 // 获取系统日志
-#[tauri::command] 
-pub fn get_app_logs( 
-    monitor_manager: State<'_, Arc<MonitorManager>>, 
-    filter_type: String, // 前端传入 "info" 或 "debug" 
-) -> CommandResult<Vec<LogEntry>> { 
-    // 获取数据库连接
-    let conn = monitor_manager.get_connection_pool().get().map_err(|e| CommandError(e.to_string()))?; 
-    // 构建 SQL：默认查询所有
-    let mut sql = "SELECT log_time, log_level, log_message FROM SystemLog".to_string(); 
-    if filter_type == "info" { 
-        sql.push_str(" WHERE log_level != 'DEBUG'"); 
-    } 
-    sql.push_str(" ORDER BY id DESC LIMIT 1000"); 
-  
-    let mut stmt = conn.prepare(&sql).map_err(|e| CommandError(e.to_string()))?; 
-    let today_prefix = Local::now().format("%Y-%m-%d").to_string();
-    // 映射查询结果
-    let logs_iter = stmt.query_map([], |row| { 
-        let time: String = row.get(0)?;
-        // 去掉毫秒部分（.999）
-        let time_without_ms = time.split('.').next().unwrap_or(&time);
-        // 如果是今天，去掉日期 (前十个字符)
-        let formatted_time = if time_without_ms.len() > 10 && time_without_ms.starts_with(&today_prefix){
-            time_without_ms[10..].to_string()
-        } else if time_without_ms.len() > 5{
-            time_without_ms[5..].to_string() // 去掉年份部分（前5个字符 "2026-"）
-        }else{
-            time_without_ms.to_string()
-        };
-        
-        Ok(LogEntry { 
-            time: formatted_time,
-            level: row.get(1)?, 
-            message: row.get(2)?, 
-        }) 
-    }).map_err(|e| CommandError(e.to_string()))?; 
-  
-    // 收集结果
-    let mut logs = Vec::new(); 
-    for log in logs_iter { 
-        logs.push(log.map_err(|e| CommandError(e.to_string()))?); 
-    } 
-  
-    Ok(logs) 
+#[tauri::command]
+pub async fn get_app_logs(
+    monitor_manager: State<'_, Arc<MonitorManager>>,
+    filter_type: String,
+) -> CommandResult<Vec<AppLogEntry>> {
+    let pool = monitor_manager.get_connection_pool();
+    spawn_blocking(move || {
+        let conn = pool.get().map_err(|e| CommandError(e.to_string()))?;
+        let mut sql = "SELECT id, log_time, log_level, log_message FROM SystemLog".to_string();
+        if filter_type == "info" {
+            sql.push_str(" WHERE log_level != 'DEBUG'");
+        }
+        sql.push_str(" ORDER BY id DESC LIMIT 1000");
+
+        let mut stmt = conn.prepare(&sql).map_err(|e| CommandError(e.to_string()))?;
+        let today = Local::now().format("%Y-%m-%d").to_string();
+        let logs = stmt.query_map([], |row| {
+            let time: String = row.get(1)?;
+            let time = time.split('.').next().unwrap_or(&time);
+            let skip = if time.len() > 10 && time.starts_with(&today) { 10 } else { 5 };
+            let time = time.get(skip..).filter(|time| !time.is_empty()).unwrap_or(time);
+            Ok(AppLogEntry {
+                id: row.get(0)?,
+                time: time.to_string(),
+                level: row.get(2)?,
+                message: row.get(3)?,
+            })
+        }).map_err(|e| CommandError(e.to_string()))?;
+        logs.collect::<rusqlite::Result<_>>().map_err(|e| CommandError(e.to_string()))
+    }).await.map_err(|e| CommandError(e.to_string()))?
 }
 
 // 打开文件夹
@@ -243,9 +236,12 @@ pub fn reset_database(app_handle: AppHandle, monitor_manager: State<'_, Arc<Moni
 
 // 获取指定目标历史控制台输出
 #[tauri::command]
-pub fn get_target_console_output(monitor_manager: State<'_, Arc<MonitorManager>>, id: usize) -> CommandResult<Vec<ConsoleMsg>>{
-    let outputs = monitor_manager.get_target_console_output(id);
-    Ok(outputs)
+pub async fn get_target_console_output(
+    monitor_manager: State<'_, Arc<MonitorManager>>,
+    id: usize,
+    after_sequence: Option<u64>,
+) -> CommandResult<Vec<ConsoleMsg>> {
+    Ok(monitor_manager.get_target_console_output(id, after_sequence))
 }
 // 更新版本
 #[tauri::command]

@@ -71,6 +71,7 @@ impl MonitorTarget {
         if self.task_handle.is_some() {
             return;
         }
+        *self.monitor_enabled.write() = true;
         let handle = match &self.target_type_cfg {
             MonitorTargetType::LocalHost => spawn(run_host_monitor(
                 self.id,
@@ -98,7 +99,6 @@ impl MonitorTarget {
             )),
         };
         self.task_handle = Some(handle);
-        *self.monitor_enabled.write() = true;
     }
 
     pub fn stop_monitor(&mut self) -> Option<JoinHandle<()>> {
@@ -253,6 +253,7 @@ pub struct Log {
 
 #[derive(Clone, Serialize, Debug)]
 pub struct ConsoleMsg {
+    pub sequence: u64,
     pub msg: String,
     pub time: String,
 }

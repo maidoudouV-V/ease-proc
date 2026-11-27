@@ -81,30 +81,34 @@ window.onload = function () {
     activeLogTab: "info",
     logList: [],
     logRefreshTimer: null,
+    logRefreshGeneration: 0,
     async openLogModal(tab = "info") {
+      clearTimeout(this.logRefreshTimer);
+      const generation = ++this.logRefreshGeneration;
       this.activeLogTab = tab;
+      this.logList = [];
       this.showLogModal = true;
-      try {
-        // 调用后端接口
-        this.logList = await invoke("get_app_logs", {
-          filterType: this.activeLogTab,
-        });
-      } catch (e) {
-        console.error("获取日志失败", e);
-        this.showToast("error", "获取日志失败", e);
-      }
-      this.logRefreshTimer = setInterval(async () => {
-        this.logList = await invoke("get_app_logs", {
-          filterType: this.activeLogTab,
-        });
-      }, 1000);
+      const refresh = async (firstLoad = false) => {
+        if (generation !== this.logRefreshGeneration) return;
+        try {
+          const logs = await invoke("get_app_logs", { filterType: tab });
+          if (generation === this.logRefreshGeneration) this.logList = logs;
+        } catch (error) {
+          if (firstLoad && generation === this.logRefreshGeneration) {
+            this.showToast("error", "获取日志失败", error?.message || String(error));
+          }
+        }
+        if (generation === this.logRefreshGeneration) {
+          this.logRefreshTimer = setTimeout(refresh, 1000);
+        }
+      };
+      await refresh(true);
     },
 
     closeLogModal() {
-      if (this.logRefreshTimer) {
-        clearInterval(this.logRefreshTimer);
-        this.logRefreshTimer = null;
-      }
+      this.logRefreshGeneration++;
+      clearTimeout(this.logRefreshTimer);
+      this.logRefreshTimer = null;
       this.showLogModal = false;
     },
 
@@ -264,12 +268,6 @@ window.onload = function () {
             updateTargetForm: updateForm,
           });
           this.showToast("success", "更新成功", "监控任务已成功更新");
-          let enabled = this.monitorList.find(
-            (item) => item.id === this.editingMonitorId,
-          )?.monitor_enabled;
-          if (enabled) {
-            this.loadingStates[this.editingMonitorId] = true;
-          }
         } else {
           // --- 新建逻辑 ---
           await invoke("add_monitor_target", {
@@ -294,41 +292,33 @@ window.onload = function () {
         }
       }
     },
-    // 启动进程
-    async startProcess(id, event) {
+    processActionTimers: {},
+    async controlProcess(id, signal) {
+      if (this.processActionTimers[id] != null) return;
+      const action = signal === "start" ? "启动" : "停止";
       this.loadingStates[id] = true;
+      const timer = setTimeout(() => {
+        this.finishProcessAction(id);
+        this.showToast("error", `${action}超时`, "未收到进程操作结果");
+        this.refreshMonitorList();
+      }, 15000);
+      this.processActionTimers[id] = timer;
       try {
-        await invoke("send_control_signal", {
-          id: parseInt(id),
-          signal: "start",
-        });
-        this.showToast("info", "启动", "正在启动进程");
+        await invoke("send_control_signal", { id: parseInt(id), signal });
+        if (this.processActionTimers[id] === timer) {
+          this.showToast("info", action, `正在${action}进程`);
+        }
       } catch (error) {
-        console.error("启动程序失败:", error);
-        this.showToast(
-          "error",
-          "启动失败",
-          error.message || "启动监控任务失败",
-        );
+        if (this.processActionTimers[id] === timer) {
+          this.finishProcessAction(id);
+          this.showToast("error", `${action}失败`, error?.message || String(error));
+        }
       }
     },
-    // 停止进程
-    async stopProcess(id, event) {
-      this.loadingStates[id] = true;
-      try {
-        await invoke("send_control_signal", {
-          id: parseInt(id),
-          signal: "stop",
-        });
-        this.showToast("info", "停止", "正在停止进程");
-      } catch (error) {
-        console.error("停止程序失败:", error);
-        this.showToast(
-          "error",
-          "停止失败",
-          error.message || "停止监控任务失败",
-        );
-      }
+    finishProcessAction(id) {
+      clearTimeout(this.processActionTimers[id]);
+      delete this.processActionTimers[id];
+      this.loadingStates[id] = false;
     },
     // 刷新监控列表
     async refreshMonitorList() {
@@ -369,13 +359,11 @@ window.onload = function () {
         if (newState) {
           await invoke("enable_monitor", { id: parseInt(target.id) });
           if (target.target_type === "RemoteHost") {
-            this.loadingStates[target.id] = false;
             this.showToast("success", "开启监测", `已开启监测: ${target.alias}`);
           }
         } else {
           await invoke("disable_monitor", { id: parseInt(target.id) });
           this.showToast("info", "关闭监测", `已关闭监测: ${target.alias}`);
-          this.loadingStates[target.id] = false;
         }
         target.monitor_enabled = newState; // 更新前端状态
         this.refreshMonitorList();
@@ -383,6 +371,7 @@ window.onload = function () {
         event.target.checked = !newState; // 失败时回滚开关状态
         target.monitor_enabled = !newState;
         this.showToast("error", "操作失败", err.toString());
+      } finally {
         this.loadingStates[target.id] = false;
       }
     },
@@ -551,6 +540,7 @@ window.onload = function () {
         let monitorList = [];
         for (let monitorTarget of event.payload) {
           if (monitorTarget.target_type === "LocalHost") {
+            if (!monitorTarget.performance_record) continue;
             this.systemStatus.cpu_usage = Math.round(
               monitorTarget.performance_record.cpu_usage,
             );
@@ -586,24 +576,26 @@ window.onload = function () {
             `启动监控`,
             `已启动${targetAlias}监控任务`,
           );
-          this.loadingStates[mt_id] = false;
           return;
         }
         switch (target_type) {
           case "LocalProcess": {
             if (signal === "error") {
               this.showToast("error", "监控启动错误", `${message}`);
-              this.loadingStates[mt_id] = false;
+              this.finishProcessAction(mt_id);
               if (target) {
                 target.monitor_enabled = false;
               }
               await this.refreshMonitorList();
             } else if (signal === "start") {
               this.showToast("success", `启动成功`, `${message}`);
-              this.loadingStates[mt_id] = false;
+              this.finishProcessAction(mt_id);
             } else if (signal === "stop") {
               this.showToast("info", `停止运行`, `${message}`);
-              this.loadingStates[mt_id] = false;
+              this.finishProcessAction(mt_id);
+            } else if (signal === "stop_error") {
+              this.showToast("error", "停止失败", message);
+              this.finishProcessAction(mt_id);
             } else if (signal === "refresh") {
               this.refreshMonitorList();
             }
